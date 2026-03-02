@@ -1,0 +1,234 @@
+# B&G Care - Docker Compose para Desarrollo Local
+# =================================================
+# Este archivo configura todo el stack de B&G Care para desarrollo local
+# Incluye: Frontend, Backend, PostgreSQL, Redis, MinIO (S3)
+
+version: '3.8'
+
+services:
+  # ============================================
+  # FRONTEND - React Application
+  # ============================================
+  web:
+    build:
+      context: ./apps/web
+      dockerfile: Dockerfile.dev
+    container_name: bg-care-web
+    ports:
+      - "3000:3000"
+    volumes:
+      - ./apps/web:/app
+      - /app/node_modules
+    environment:
+      - VITE_API_URL=http://localhost:4000
+      - VITE_WS_URL=ws://localhost:4000
+      - NODE_ENV=development
+    depends_on:
+      - api
+    networks:
+      - bg-care-network
+
+  # ============================================
+  # BACKEND - Node.js API
+  # ============================================
+  api:
+    build:
+      context: ./apps/api
+      dockerfile: Dockerfile.dev
+    container_name: bg-care-api
+    ports:
+      - "4000:4000"
+    volumes:
+      - ./apps/api:/app
+      - /app/node_modules
+    environment:
+      # Database
+      - DATABASE_URL=postgresql://bgcare:bgcare_password@postgres:5432/bgcare?schema=public
+      
+      # Redis
+      - REDIS_URL=redis://redis:6379
+      
+      # MinIO / S3
+      - S3_ENDPOINT=minio:9000
+      - S3_ACCESS_KEY=minioadmin
+      - S3_SECRET_KEY=minioadmin
+      - S3_BUCKET=bg-care
+      - S3_USE_SSL=false
+      
+      # JWT
+      - JWT_SECRET=your-super-secret-jwt-key-change-in-production
+      - JWT_REFRESH_SECRET=your-super-secret-refresh-key-change-in-production
+      - JWT_EXPIRES_IN=15m
+      - JWT_REFRESH_EXPIRES_IN=7d
+      
+      # App
+      - NODE_ENV=development
+      - PORT=4000
+      - LOG_LEVEL=debug
+      
+      # Email (opcional para desarrollo)
+      - SMTP_HOST=mailpit
+      - SMTP_PORT=1025
+      - SMTP_USER=
+      - SMTP_PASS=
+      - FROM_EMAIL=noreply@bg-care.local
+      
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_started
+      minio:
+        condition: service_started
+      mailpit:
+        condition: service_started
+    networks:
+      - bg-care-network
+
+  # ============================================
+  # DATABASE - PostgreSQL 15
+  # ============================================
+  postgres:
+    image: postgres:15-alpine
+    container_name: bg-care-postgres
+    ports:
+      - "5432:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./init-scripts:/docker-entrypoint-initdb.d
+    environment:
+      - POSTGRES_USER=bgcare
+      - POSTGRES_PASSWORD=bgcare_password
+      - POSTGRES_DB=bgcare
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U bgcare -d bgcare"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+    networks:
+      - bg-care-network
+
+  # ============================================
+  # CACHE - Redis 7
+  # ============================================
+  redis:
+    image: redis:7-alpine
+    container_name: bg-care-redis
+    ports:
+      - "6379:6379"
+    volumes:
+      - redis_data:/data
+    command: redis-server --appendonly yes
+    networks:
+      - bg-care-network
+
+  # ============================================
+  # STORAGE - MinIO (S3-compatible)
+  # ============================================
+  minio:
+    image: minio/minio:latest
+    container_name: bg-care-minio
+    ports:
+      - "9000:9000"   # API S3
+      - "9001:9001"   # Console Web
+    volumes:
+      - minio_data:/data
+    environment:
+      - MINIO_ROOT_USER=minioadmin
+      - MINIO_ROOT_PASSWORD=minioadmin
+    command: server /data --console-address ":9001"
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:9000/minio/health/live"]
+      interval: 30s
+      timeout: 20s
+      retries: 3
+    networks:
+      - bg-care-network
+
+  # ============================================
+  # MinIO Setup - Crear bucket inicial
+  # ============================================
+  minio-setup:
+    image: minio/mc:latest
+    container_name: bg-care-minio-setup
+    depends_on:
+      - minio
+    entrypoint: >
+      /bin/sh -c "
+      sleep 10;
+      /usr/bin/mc config host add bgminio http://minio:9000 minioadmin minioadmin;
+      /usr/bin/mc mb bgminio/bg-care || true;
+      /usr/bin/mc policy set private bgminio/bg-care;
+      exit 0;
+      "
+    networks:
+      - bg-care-network
+
+  # ============================================
+  # EMAIL - Mailpit (para desarrollo)
+  # ============================================
+  mailpit:
+    image: axllent/mailpit:latest
+    container_name: bg-care-mailpit
+    ports:
+      - "1025:1025"   # SMTP
+      - "8025:8025"   # Web UI
+    volumes:
+      - mailpit_data:/data
+    environment:
+      - MP_DATABASE=/data/mailpit.db
+      - MP_SMTP_AUTH_ACCEPT_ANY=1
+      - MP_SMTP_AUTH_ALLOW_INSECURE=1
+    networks:
+      - bg-care-network
+
+  # ============================================
+  # ADMINER - GUI para PostgreSQL (opcional)
+  # ============================================
+  adminer:
+    image: adminer:latest
+    container_name: bg-care-adminer
+    ports:
+      - "8080:8080"
+    depends_on:
+      - postgres
+    networks:
+      - bg-care-network
+
+  # ============================================
+  # REDIS COMMANDER - GUI para Redis (opcional)
+  # ============================================
+  redis-commander:
+    image: rediscommander/redis-commander:latest
+    container_name: bg-care-redis-commander
+    ports:
+      - "8081:8081"
+    environment:
+      - REDIS_HOSTS=local:redis:6379
+    depends_on:
+      - redis
+    networks:
+      - bg-care-network
+
+# ============================================
+# VOLÚMENES PERSISTENTES
+# ============================================
+volumes:
+  postgres_data:
+    driver: local
+  redis_data:
+    driver: local
+  minio_data:
+    driver: local
+  mailpit_data:
+    driver: local
+
+# ============================================
+# REDES
+# ============================================
+networks:
+  bg-care-network:
+    driver: bridge
+    ipam:
+      config:
+        - subnet: 172.20.0.0/16
